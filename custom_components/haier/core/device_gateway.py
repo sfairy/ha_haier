@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 
+from ..const import DOMAIN
 from .client import HaierClient
 from .device import HaierDevice
 from .event import EVENT_DEVICE_CONTROL, EVENT_DEVICE_DATA_CHANGED, EVENT_GATEWAY_DISCONNECTED, \
@@ -31,10 +32,11 @@ def random_str(length: int = 32) -> str:
 
 class HaierDeviceGateway:
 
-    def __init__(self, hass: HomeAssistant, client: HaierClient, token: str):
+    def __init__(self, hass: HomeAssistant, client: HaierClient, token: str, client_id: str):
         self._hass = hass
         self._client = client
         self._token = token
+        self._client_id = client_id or random_str(32)
         self._session = async_get_clientsession(hass)
 
     async def connect(self, target_devices: List[HaierDevice]):
@@ -60,12 +62,13 @@ class HaierDeviceGateway:
         server = await self._client.get_device_gateway()
         _LOGGER.debug('device gateway: {}'.format(server))
 
-        agClientId = self._token
+        agClientId = self._client_id
         cancels = []
         try:
-            url = '{}/userag?token={}&agClientId={}'.format(server, self._token, agClientId)
-            async with self._session.ws_connect(url) as ws:
+            params = {'token': self._token, 'agClientId': agClientId}
+            async with self._session.ws_connect(f'{server}/userag', params=params) as ws:
                 _LOGGER.debug('device gateway connected')
+                self._set_connected(True)
 
                 # 订阅设备状态
                 await ws.send_str(json.dumps({
@@ -105,9 +108,20 @@ class HaierDeviceGateway:
                     else:
                         _LOGGER.warning("收到未知类型的消息: {}".format(msg.type))
         finally:
+            self._set_connected(False)
             fire_event(self._hass, EVENT_GATEWAY_DISCONNECTED, {})
             for cancel in cancels:
                 cancel()
+
+    def _set_connected(self, connected: bool) -> None:
+        """
+        记录网关连接状态，供服务调用判断指令能否下发
+        :param connected:
+        :return:
+        """
+        # 集成卸载时会先取消网关任务再清理hass.data，此处需要兼容data已被清理的情况
+        if DOMAIN in self._hass.data:
+            self._hass.data[DOMAIN]['gateway_connected'] = connected
 
     async def _start_heartbeat_sender(self, ws, agClientId: str):
         async def task(now):

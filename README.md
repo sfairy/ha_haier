@@ -7,10 +7,12 @@
 
 ## 功能
 
-- 账号密码登录，或手动填写 Token 接入云端设备
-- 自动刷新 Token
-- 支持平台：`climate`、`water_heater`、`cover`、`sensor`、`binary_sensor`、`switch`、`select`、`number`
+- 官方授权页（OAuth2）登录、账号密码登录，或手动填写 Token 接入云端设备
+- 自动刷新 Token；网页授权 Token 走独立签发端点续期，过期可自动拉起重新认证
+- 支持平台：`climate`、`water_heater`、`cover`、`sensor`、`binary_sensor`、`switch`、`select`、`number`、`button`
+- 支持空调、燃气热水器、储水式电热水器（半胆 / 整胆）、窗帘、洗衣机/干衣机，以及单向命令（如冰箱杀菌按钮）
 - 燃气热水器用水 / 用气统计传感器（日、月、年）
+- `haier.send_raw_command` 服务，可直接下发原始属性
 - UI 配置：设备筛选、实体筛选、实体名称、偏好设置
 
 ## 安装
@@ -37,10 +39,30 @@
 1. 进入 **设置 → 设备与服务 → 添加集成**
 2. 搜索 **海尔智家**
 3. 选择登录方式：
-   - **账号密码（推荐）**：输入海尔智家手机号和密码（密码仅用于本次登录，不会保存）
+   - **官方授权页（推荐）**：点击后跳转海尔授权页登录，登录成功自动回到 Home Assistant。回调地址必须为 `http://homeassistant.local:8123/auth/external/callback`，若你的 HA 访问地址不同，请先到 **设置 → 系统 → 网络 → 外部 URL** 配置为该地址，否则会提示回调不匹配
+   - **账号密码**：输入海尔智家手机号和密码（密码仅用于本次登录，不会保存）
    - **手动 Token（高级）**：填写 `Client Id`、`Refresh Token`，并选择 Token 来源（微信小程序 / App）
 4. 可选填写 `Access User Token`（用水/用气统计接口需要；见下文）
 5. 按需在集成选项中配置设备过滤、实体过滤、实体名称与偏好设置
+
+> 网页授权登录只能获取 `userId` 作为账号标识，用水/用气统计仍可能需要单独填写 `Access User Token`。
+
+### 服务
+
+- `haier.send_raw_command`：使用海尔原始设备 ID 直接发送属性，内容不做校验。集成未加载或设备网关未连接时会报错。
+
+```yaml
+service: haier.send_raw_command
+data:
+  device_id: AABBCCDDEEFF
+  attrs:
+    targetTemp: '42'
+    onOffStatus: true
+```
+
+### 升级提示
+
+v2.2.0 起实体 `entity_id` 由集成按 `unique_id` 统一生成，升级后部分实体 ID 可能变化，请在 **设置 → 设备与服务 → 实体** 中核对，并修正相关自动化。
 
 ### Access User Token（用水/用气统计）
 
@@ -57,8 +79,8 @@
 
 ## 要求
 
-- Home Assistant ≥ 2024.1.0
-- 有效的海尔智家账号（手机号密码，或 Client Id / Refresh Token）
+- Home Assistant ≥ 2024.11.0
+- 有效的海尔智家账号（官方授权页，或手机号密码，或 Client Id / Refresh Token）
 
 ## 仓库结构
 

@@ -2,6 +2,7 @@ import logging
 from abc import ABC, abstractmethod
 
 from homeassistant.helpers.entity import DeviceInfo, Entity
+from homeassistant.util import slugify
 
 from . import DOMAIN
 from .core.attribute import HaierAttribute
@@ -21,13 +22,15 @@ class HaierAbstractEntity(Entity, ABC):
 
     def __init__(self, device: HaierDevice, attribute: HaierAttribute):
         self._attr_unique_id = '{}.{}_{}'.format(DOMAIN, device.id, attribute.key).lower()
+        self.entity_id = '{}.{}'.format(attribute.platform, slugify(self._attr_unique_id))
         self._attr_should_poll = False
 
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device.id.lower())},
             name=device.name,
             manufacturer='海尔智家',
-            model=device.product_name
+            model=device.product_name,
+            serial_number=device.id,
         )
 
         self._attr_name = attribute.display_name
@@ -76,7 +79,16 @@ class HaierAbstractEntity(Entity, ABC):
 
             self._attr_available = True
             self._attributes_data = event.data['attributes']
-            self._update_value()
+            try:
+                self._update_value()
+            except KeyError as e:
+                # 云端下发的快照并不总是包含该设备的全部属性，缺少本实体所需的
+                # 属性时保留上一次的值，等待下一次包含该属性的推送。
+                _LOGGER.debug(
+                    'entity [%s] attribute %s missing in this snapshot, keep previous value',
+                    self._attr_unique_id, e
+                )
+                return
             self.schedule_update_ha_state()
 
         self.async_on_remove(listen_event(self.hass, EVENT_DEVICE_DATA_CHANGED, data_callback))

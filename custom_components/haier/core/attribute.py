@@ -4,7 +4,7 @@ from typing import List
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.components.switch import SwitchDeviceClass
-from homeassistant.const import Platform, UnitOfTemperature, PERCENTAGE, UnitOfVolume, UnitOfEnergy
+from homeassistant.const import Platform, UnitOfTemperature, PERCENTAGE, UnitOfVolume, UnitOfEnergy, UnitOfTime
 
 from custom_components.haier.helpers import equals_ignore_case, contains_any_ignore_case
 
@@ -97,6 +97,15 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         if writable and equals_ignore_case(attribute['valueRange']['type'], 'STEP') and contains_any_ignore_case(attribute['valueRange']['dataStep']['dataType'], ['Integer', 'Double']):
             return self._parse_as_number(attribute)
 
+        # One-way boolean commands (for example the refrigerator's forced
+        # sterilization actions) are represented by a one-item LIST.  They are
+        # not selects: the returned false value means "not currently firing"
+        # and is not one of the selectable options.  Expose them as buttons so
+        # HA never presents an invalid current option or a misleading toggle.
+        if writable and V1SpecAttributeParser._is_one_way_boolean_command(attribute):
+            return self._parse_as_button(attribute)
+
+        # 一定要在select之前，不然会被select覆盖
         if writable and V1SpecAttributeParser._is_binary_attribute(attribute):
             return self._parse_as_switch(attribute)
 
@@ -114,14 +123,26 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
             # https://github.com/banto6/haier/issues/53 有空调分左右风区
             ['targetTemperature', 'operationMode', 'windSpeedL', 'windSpeedR']
         ]
+        is_climate = False
         for feature_fields in climate_feature_fields:
             if len(list(set(feature_fields) - set(all_attribute_keys))) == 0:
                 yield self._parse_as_climate(attributes, feature_fields)
+                is_climate = True
                 break
 
         # 燃气热水器
         if 'outWaterTemp' in all_attribute_keys and 'targetTemp' in all_attribute_keys and 'onOffStatus' in all_attribute_keys:
             yield self._parse_as_gas_water_heater(attributes)
+        # 储水式电热水器
+        # 这类设备的 targetTemperature 是只读属性，实际通过可写的“洗浴温度”组命令
+        # scourTargetTemp 控温，heatingMode 提供半胆/整胆加热模式。
+        # 空调也带 targetTemperature，需要用 is_climate 排除。
+        elif not is_climate \
+                and 'targetTemperature' in all_attribute_keys \
+                and 'currentTemperature' in all_attribute_keys \
+                and 'heatingMode' in all_attribute_keys \
+                and self._find_temperature_setter(attributes) is not None:
+            yield self._parse_as_electric_water_heater(attributes)
 
         # 窗帘
         if 'openDegree' in all_attribute_keys:
@@ -129,7 +150,8 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
 
         # 洗碗机/洗衣机：对只读LIST类型的洗涤模式属性，保留原Sensor作为状态读取，
         # 同时额外生成Select实体用于在HA中切换模式
-        _control_attrs = {'washprog', 'partitionwashstatus', 'runningmode'}
+        # 干衣机：drycycle(干燥程序)固件实际接受写入（含一键智烘），据此生成Select支持远程选程序
+        _control_attrs = {'washprog', 'partitionwashstatus', 'runningmode', 'drycycle'}
         for attr in attributes:
             if attr['name'].lower() in _control_attrs \
                     and equals_ignore_case(attr['valueRange']['type'], 'LIST'):
@@ -216,6 +238,26 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         return HaierAttribute(attribute['name'], attribute['desc'], Platform.SWITCH, options)
 
     @staticmethod
+    def _parse_as_button(attribute):
+        item = attribute['valueRange']['dataList'][0]
+        return HaierAttribute(
+            attribute['name'],
+            attribute['desc'],
+            Platform.BUTTON,
+            ext={'command_value': item['data']}
+        )
+
+    @staticmethod
+    def _is_one_way_boolean_command(attribute):
+        value_range = attribute.get('valueRange', {})
+        data_list = value_range.get('dataList', [])
+        return (
+            equals_ignore_case(value_range.get('type'), 'LIST')
+            and len(data_list) == 1
+            and str(data_list[0].get('data')).lower() in ('true', 'false')
+        )
+
+    @staticmethod
     def _parse_as_climate(attributes: List[dict], feature_fields: List[str]):
         for attr in attributes:
             if attr['name'] == 'targetTemperature':
@@ -258,6 +300,68 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         }
 
         return HaierAttribute('gas_water_heater', 'GasWaterHeater', Platform.WATER_HEATER, options, ext)
+
+    @staticmethod
+    def _find_temperature_setter(attributes: List[dict]):
+        """查找真正可写的温度控制属性。
+
+        燃气热水器为 targetTemp；储水式电热水器的 targetTemperature 只读
+        （其可写标记还可能随设备状态变化），控温实际使用可写组命令
+        scourTargetTemp（物模型描述为“洗浴温度”），因此优先选择它。
+        """
+        candidates = ('scourTargetTemp', 'targetTemperature', 'targetTemp')
+        for name in candidates:
+            for attr in attributes:
+                if attr['name'] == name \
+                        and attr.get('writable') \
+                        and equals_ignore_case(attr['valueRange']['type'], 'STEP'):
+                    return attr
+
+        return None
+
+    @staticmethod
+    def _parse_as_electric_water_heater(attributes: List[dict]):
+        setter = V1SpecAttributeParser._find_temperature_setter(attributes)
+        if setter is None:
+            raise RuntimeError('writable temperature attribute not found')
+
+        data_step = setter['valueRange']['dataStep']
+        options = {
+            'min_temp': float(data_step['minValue']),
+            'max_temp': float(data_step['maxValue']),
+            'target_temperature_step': float(data_step.get('step', 1))
+        }
+
+        heating_mode_value_by_option = {}
+        for attr in attributes:
+            if attr['name'] == 'heatingMode':
+                for item in attr['valueRange']['dataList']:
+                    # 0 为“未设置”，不作为可选的加热模式
+                    if str(item['data']) != '0':
+                        heating_mode_value_by_option[item['desc']] = str(item['data'])
+                break
+
+        heating_mode_option_by_value = {
+            value: option for option, value in heating_mode_value_by_option.items()
+        }
+        # 设备上报“未设置”时使用的兜底模式，优先整胆加热
+        default_operation = '整胆加热' if '整胆加热' in heating_mode_value_by_option \
+            else next(iter(heating_mode_value_by_option), None)
+
+        ext = {
+            'customize': True,
+            'water_heater_type': 'electric',
+            'set_temperature_key': setter['name'],
+            'target_temperature_key': 'targetTemperature',
+            'current_temperature_key': 'currentTemperature',
+            'on_off_key': 'onOffStatus',
+            'heating_mode_key': 'heatingMode',
+            'heating_mode_value_by_option': heating_mode_value_by_option,
+            'heating_mode_option_by_value': heating_mode_option_by_value,
+            'default_operation': default_operation
+        }
+
+        return HaierAttribute('water_heater', 'ElectricWaterHeater', Platform.WATER_HEATER, options, ext)
 
     @staticmethod
     def _parse_as_cover(attributes: List[dict]):
@@ -312,5 +416,8 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
 
         if '用电量' in attribute['desc']:
             return state_class, SensorDeviceClass.ENERGY, UnitOfEnergy.KILO_WATT_HOUR
+
+        if '时间' in attribute['desc'] or '时长' in attribute['desc']:
+            return state_class, SensorDeviceClass.DURATION, UnitOfTime.MINUTES
 
         return state_class, None, None
