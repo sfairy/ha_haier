@@ -41,7 +41,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     )
 
 
-class HaierWaterHeater(HaierAbstractEntity, WaterHeaterEntity):
+class HaierWaterHeaterBase(HaierAbstractEntity, WaterHeaterEntity):
+    def _set_temperatures(self, current, target):
+        current = float(current) if current is not None else None
+        target = float(target) if target is not None else None
+        if NATIVE_TEMPERATURE:
+            self._attr_native_current_temperature = current
+            self._attr_native_target_temperature = target
+        else:
+            self._attr_current_temperature = current
+            self._attr_target_temperature = target
+
+
+class HaierWaterHeater(HaierWaterHeaterBase):
 
     def __init__(self, device: HaierDevice, attribute: HaierAttribute):
         super().__init__(device, attribute)
@@ -56,26 +68,15 @@ class HaierWaterHeater(HaierAbstractEntity, WaterHeaterEntity):
         """List of available operation modes."""
         return [STATE_OFF, STATE_GAS]
 
-    def set_temperature(self, **kwargs) -> None:
-        self._send_command({
+    async def async_set_temperature(self, **kwargs) -> None:
+        await self._send_command({
             'targetTemp': kwargs['temperature']
         })
 
     def _update_value(self):
-        if 'outWaterTemp' in self._attributes_data:
-            if NATIVE_TEMPERATURE:
-                self._attr_native_current_temperature = float(self._attributes_data['outWaterTemp'])
-            else:
-                self._attr_current_temperature = float(self._attributes_data['outWaterTemp'])
-
-        if 'targetTemp' in self._attributes_data:
-            if NATIVE_TEMPERATURE:
-                self._attr_native_target_temperature = float(self._attributes_data['targetTemp'])
-            else:
-                self._attr_target_temperature = float(self._attributes_data['targetTemp'])
-
-        if 'onOffStatus' not in self._attributes_data:
-            return
+        current = self._attributes_data.get('outWaterTemp')
+        target = self._attributes_data.get('targetTemp')
+        self._set_temperatures(current, target)
 
         if not try_read_as_bool(self._attributes_data['onOffStatus']):
             self._attr_current_operation = STATE_OFF
@@ -84,30 +85,30 @@ class HaierWaterHeater(HaierAbstractEntity, WaterHeaterEntity):
             self._attr_current_operation = STATE_GAS
             self._attr_is_away_mode_on = False
 
-    def turn_away_mode_on(self):
+    async def async_turn_away_mode_on(self):
         """Turn away mode on."""
-        self._send_command({
+        await self._send_command({
             'onOffStatus': False
         })
 
-    def turn_away_mode_off(self):
+    async def async_turn_away_mode_off(self):
         """Turn away mode off."""
-        self._send_command({
+        await self._send_command({
             'onOffStatus': True
         })
 
-    def set_operation_mode(self, operation_mode):
+    async def async_set_operation_mode(self, operation_mode):
         """Set operation mode"""
         if operation_mode == STATE_GAS:
             power_state = True
         else:
             power_state = False
-        self._send_command({
+        await self._send_command({
             'onOffStatus': power_state
         })
 
 
-class HaierElectricWaterHeater(HaierAbstractEntity, WaterHeaterEntity):
+class HaierElectricWaterHeater(HaierWaterHeaterBase):
     """储水式电热水器。
 
     物模型中 targetTemperature 为只读属性，控温实际使用可写的组命令
@@ -151,7 +152,7 @@ class HaierElectricWaterHeater(HaierAbstractEntity, WaterHeaterEntity):
         """List of available operation modes."""
         return [STATE_OFF, *self._heating_mode_value_by_option.keys()]
 
-    def set_temperature(self, **kwargs) -> None:
+    async def async_set_temperature(self, **kwargs) -> None:
         """Set new target temperature."""
         temperature = kwargs.get('temperature')
         if temperature is None:
@@ -162,26 +163,26 @@ class HaierElectricWaterHeater(HaierAbstractEntity, WaterHeaterEntity):
         if float(self._attribute.options.get('target_temperature_step') or 1) >= 1:
             value = int(round(value))
 
-        self._send_command({
+        await self._send_command({
             self._set_temperature_key: str(value)
         })
 
-    def turn_on(self, **kwargs) -> None:
+    async def async_turn_on(self, **kwargs) -> None:
         """Turn the water heater on."""
-        self._send_command({
+        await self._send_command({
             self._on_off_key: True
         })
 
-    def turn_off(self, **kwargs) -> None:
+    async def async_turn_off(self, **kwargs) -> None:
         """Turn the water heater off."""
-        self._send_command({
+        await self._send_command({
             self._on_off_key: False
         })
 
-    def set_operation_mode(self, operation_mode: str) -> None:
+    async def async_set_operation_mode(self, operation_mode: str) -> None:
         """Set new operation mode."""
         if operation_mode == STATE_OFF:
-            self._send_command({
+            await self._send_command({
                 self._on_off_key: False
             })
             return
@@ -191,18 +192,16 @@ class HaierElectricWaterHeater(HaierAbstractEntity, WaterHeaterEntity):
             raise ValueError('Unsupported operation mode: {}'.format(operation_mode))
 
         if self._is_power_on():
-            self._send_command({
+            await self._send_command({
                 self._heating_mode_key: mode_value
             })
             return
 
-        # 关机状态下 heatingMode 命令不会生效，需要先开机再下发加热模式
-        self._send_command({
-            self._on_off_key: True
-        })
-        self._send_command_later({
-            self._heating_mode_key: mode_value
-        }, delay=3)
+        # 保留原有开机顺序和延迟，但不能将第二条指令交给重连后的新会话。
+        gateway = self._get_gateway()
+        await gateway.send_command(self._device.id, {self._on_off_key: True})
+        await asyncio.sleep(3)
+        await gateway.send_command(self._device.id, {self._heating_mode_key: mode_value})
 
     def _is_power_on(self) -> bool:
         try:
@@ -210,41 +209,14 @@ class HaierElectricWaterHeater(HaierAbstractEntity, WaterHeaterEntity):
         except ValueError:
             return False
 
-    def _send_command_later(self, attributes: dict, delay: float) -> None:
-        """延迟发送控制命令（如开机后再切换加热模式）。"""
-
-        async def send_later():
-            await asyncio.sleep(delay)
-            self._send_command(attributes)
-
-        # set_operation_mode 在 executor 线程中执行，使用 add_job 调度回事件循环
-        self.hass.add_job(send_later)
-
     def _update_value(self):
         data = self._attributes_data
+        self._set_temperatures(data.get(self._current_temperature_key), data.get(self._target_temperature_key))
 
-        current_temperature = data.get(self._current_temperature_key)
-        if current_temperature is not None:
-            if NATIVE_TEMPERATURE:
-                self._attr_native_current_temperature = float(current_temperature)
-            else:
-                self._attr_current_temperature = float(current_temperature)
-
-        target_temperature = data.get(self._target_temperature_key)
-        if target_temperature is not None:
-            if NATIVE_TEMPERATURE:
-                self._attr_native_target_temperature = float(target_temperature)
-            else:
-                self._attr_target_temperature = float(target_temperature)
-
-        on_off = data.get(self._on_off_key)
-        if on_off is not None and not try_read_as_bool(on_off):
-            # 关机状态
+        if not try_read_as_bool(data[self._on_off_key]):
             self._attr_current_operation = STATE_OFF
             return
 
-        heating_mode = data.get(self._heating_mode_key)
-        if heating_mode is not None:
-            self._attr_current_operation = self._heating_mode_option_by_value.get(
-                str(heating_mode), self._default_operation
-            )
+        self._attr_current_operation = self._heating_mode_option_by_value.get(
+            str(data[self._heating_mode_key]), self._default_operation
+        )

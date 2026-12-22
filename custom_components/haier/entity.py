@@ -1,15 +1,18 @@
 import logging
 from abc import ABC, abstractmethod
 
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo, Entity
 from homeassistant.util import slugify
 
 from . import DOMAIN
 from .core.attribute import HaierAttribute
 from .core.device import HaierDevice
-from .core.event import EVENT_DEVICE_DATA_CHANGED, EVENT_DEVICE_CONTROL, \
+from .core.device_gateway import get_gateway
+from .core.event import EVENT_DEVICE_DATA_CHANGED, \
     EVENT_DEVICE_ONLINE_CHANGED, EVENT_GATEWAY_DISCONNECTED
-from .core.event import listen_event, fire_event
+from .core.event import listen_event
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,66 +47,62 @@ class HaierAbstractEntity(Entity, ABC):
         # 保存当前设备下所有attribute的数据
         self._attributes_data = {}
 
-    def _send_command(self, attributes):
-        """
-        发送控制命令
-        :param attributes:
-        :return:
-        """
-        fire_event(self.hass, EVENT_DEVICE_CONTROL, {
-            'deviceId': self._device.id,
-            'attributes': attributes
-        })
+    def _get_gateway(self):
+        if not self.hass or self.hass.data.get(DOMAIN) is not self._runtime or not self.available:
+            raise HomeAssistantError('设备状态不可用，指令无法下发')
+        return get_gateway(self.hass)
+
+    async def _send_command(self, attributes):
+        await self._get_gateway().send_command(self._device.id, attributes)
 
     @abstractmethod
     def _update_value(self):
         pass
 
     async def async_added_to_hass(self) -> None:
+        self._runtime = self.hass.data[DOMAIN]
         entity_name_key = '{}.{}'.format(self._device.id, self._attribute.key)
-        custom_name = self.hass.data.get(DOMAIN, {}).get('entity_names', {}).get(entity_name_key, '')
+        custom_name = self._runtime.get('entity_names', {}).get(entity_name_key, '')
         if custom_name:
             self._attr_name = custom_name
 
-        # 监听网关状态
+        # HA 总线在事件循环内依次分发，避免线程池中的旧回调覆盖重连后的状态。
+        @callback
         def gateway_disconnected_callback(event):
+            self._attributes_data.clear()
             self._attr_available = False
-            self.schedule_update_ha_state()
+            self.async_write_ha_state()
 
         self.async_on_remove(listen_event(self.hass, EVENT_GATEWAY_DISCONNECTED, gateway_disconnected_callback))
 
-        # 监听数据变化事件
+        @callback
         def data_callback(event):
-            if event.data['deviceId'] != self._device.id:
+            if event.data['deviceId'] != self._device.id or not event.data['attributes']:
+                return
+            if self.hass.data.get(DOMAIN) is not self._runtime or not self._runtime['gateway_connected']:
                 return
 
+            # DigitalModel 和 HTTP 物模型都可能省略无 value 的属性。
+            self._attributes_data.update(event.data['attributes'])
             self._attr_available = True
-            self._attributes_data = event.data['attributes']
             try:
                 self._update_value()
-            except KeyError as e:
-                # 云端下发的快照并不总是包含该设备的全部属性，缺少本实体所需的
-                # 属性时保留上一次的值，等待下一次包含该属性的推送。
-                _LOGGER.debug(
-                    'entity [%s] attribute %s missing in this snapshot, keep previous value',
-                    self._attr_unique_id, e
-                )
-                return
-            self.schedule_update_ha_state()
+            except (KeyError, ValueError, TypeError) as err:
+                self._attr_available = False
+                _LOGGER.debug('Incomplete state for %s (%s)', self._attr_unique_id, type(err).__name__)
+            self.async_write_ha_state()
 
         self.async_on_remove(listen_event(self.hass, EVENT_DEVICE_DATA_CHANGED, data_callback))
 
-        # 监听设备在线状态
+        @callback
         def device_online_callback(event):
-            if event.data['deviceId'] != self._device.id:
+            if event.data['deviceId'] != self._device.id or event.data['online']:
+                # 上线通知没有属性，等收到有效数据再恢复可用。
                 return
-
-            # 配置为忽略设备在线/离线状态时，可用性完全由数据和网关连接驱动，
-            # 不再随设备上线/离线变化，从而在设备离线时保留最后一次的状态
-            if self.hass.data[DOMAIN]['ignore_device_offline']:
+            if self._runtime['ignore_device_offline']:
                 return
-
-            self._attr_available = event.data['online']
-            self.schedule_update_ha_state()
+            self._attributes_data.clear()
+            self._attr_available = False
+            self.async_write_ha_state()
 
         self.async_on_remove(listen_event(self.hass, EVENT_DEVICE_ONLINE_CHANGED, device_online_callback))

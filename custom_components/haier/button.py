@@ -34,7 +34,7 @@ class HaierButton(HaierAbstractEntity, ButtonEntity):
         # incoming snapshot to mark the command available.
         return None
 
-    def press(self, **kwargs: Any) -> None:
-        self._send_command({
+    async def async_press(self, **kwargs: Any) -> None:
+        await self._send_command({
             self._attribute.key: self._attribute.ext['command_value']
         })

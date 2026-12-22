@@ -4,30 +4,89 @@ import json
 import logging
 import random
 import zlib
-from datetime import timedelta
 from typing import List
 
 import aiohttp
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.event import async_track_time_interval
 
 from ..const import DOMAIN
 from .client import HaierClient
 from .device import HaierDevice
-from .event import EVENT_DEVICE_CONTROL, EVENT_DEVICE_DATA_CHANGED, EVENT_GATEWAY_DISCONNECTED, \
-    EVENT_DEVICE_ONLINE_CHANGED
-from .event import listen_event, fire_event
+from .event import (
+    EVENT_DEVICE_DATA_CHANGED,
+    EVENT_DEVICE_ONLINE_CHANGED,
+    EVENT_GATEWAY_DISCONNECTED,
+    fire_event,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
-FORCE_REFRESH_PRODUCT_NAMES = [
-    'JSQ30-16R3BWU1'
-]
+FORCE_REFRESH_PRODUCT_NAMES = ['JSQ30-16R3BWU1']
+HEARTBEAT_INTERVAL = 60
+# 没有约定的心跳应答。长时间没有任何入站消息时，保守地重新订阅。
+RECEIVE_TIMEOUT = 15 * 60
+SEND_TIMEOUT = 10
+REQUEST_TIMEOUT = 30
+REFRESH_INTERVAL = 5 * 60
+RETRY_INTERVAL = 60
+MAX_BACKOFF = 300
 
 
 def random_str(length: int = 32) -> str:
     return ''.join(random.choice('abcdef1234567890') for _ in range(length))
+
+
+class GatewayConnection:
+    """控制请求绑定当前连接，发送失败或断开后不转发到下一条连接。"""
+
+    def __init__(self, ws, client_id: str):
+        self.ws = ws
+        self.client_id = client_id
+        self.closed = asyncio.Event()
+
+    async def send_command(self, device_id: str, attributes: dict):
+        """只等待本地写入，设备状态由推送或快照确认。"""
+        if self.closed.is_set() or self.ws.closed:
+            self.closed.set()
+            raise HomeAssistantError('设备网关已断开，指令无法下发')
+
+        sn = random_str(32)
+        payload = json.dumps({
+            'agClientId': self.client_id,
+            'topic': 'BatchCmdReq',
+            'content': {
+                'trace': random_str(32),
+                'sn': sn,
+                'data': [{
+                    'sn': sn,
+                    'index': 0,
+                    'delaySeconds': 0,
+                    'subSn': sn + ':0',
+                    'deviceId': device_id,
+                    'cmdArgs': attributes
+                }]
+            }
+        })
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self.ws.send_str(payload)
+        except Exception as err:
+            self.closed.set()
+            _LOGGER.warning('Command write failed (%s)', type(err).__name__)
+            raise HomeAssistantError('网关写入失败，设备执行结果未知') from None
+        if self.closed.is_set() or self.ws.closed:
+            self.closed.set()
+            raise HomeAssistantError('网关已断开，设备执行结果未知')
+
+
+def get_gateway(hass: HomeAssistant) -> GatewayConnection:
+    runtime = hass.data.get(DOMAIN, {})
+    gateway = runtime.get('gateway')
+    if gateway is None or not runtime.get('gateway_connected'):
+        raise HomeAssistantError('集成未加载或设备网关未连接，指令无法下发')
+    return gateway
 
 
 class HaierDeviceGateway:
@@ -38,142 +97,198 @@ class HaierDeviceGateway:
         self._token = token
         self._client_id = client_id or random_str(32)
         self._session = async_get_clientsession(hass)
+        self._runtime = hass.data[DOMAIN]
+        self._connection: GatewayConnection | None = None
+        self._pending: dict[str, dict] = {}
+        self._offline: set[str] = set()
+
+    def _active(self) -> bool:
+        return (
+            self._connection is not None
+            and not self._connection.closed.is_set()
+            and self._hass.data.get(DOMAIN) is self._runtime
+            and self._runtime.get('gateway') is self._connection
+        )
 
     async def connect(self, target_devices: List[HaierDevice]):
-        """
-        循环监听设备状态
-        :param target_devices:  需要监听数据变化的设备
-        :return:
-        """
         retry_delay = 1
-        while True:
+        loop = asyncio.get_running_loop()
+        while self._hass.data.get(DOMAIN) is self._runtime:
+            started = loop.time()
             try:
                 await self._connect(target_devices)
-                retry_delay = 1
-            except asyncio.CancelledError:
-                _LOGGER.debug("device gateway stopped")
-                return
-            except:
-                _LOGGER.exception("device gateway disconnected. Waiting %ds to retry.", retry_delay)
+            except Exception as err:
+                # aiohttp 的异常文本可能含 URL 中的 token。
+                if loop.time() - started >= HEARTBEAT_INTERVAL:
+                    retry_delay = 1
+                _LOGGER.warning('Gateway disconnected (%s), retry in %ds', type(err).__name__, retry_delay)
                 await asyncio.sleep(retry_delay)
-                retry_delay = min(retry_delay * 2, 300)
+                retry_delay = min(retry_delay * 2, MAX_BACKOFF)
 
     async def _connect(self, target_devices: List[HaierDevice]):
-        server = await self._client.get_device_gateway()
-        _LOGGER.debug('device gateway: {}'.format(server))
+        async with asyncio.timeout(REQUEST_TIMEOUT):
+            server = await self._client.get_device_gateway()
+            params = {'token': self._token, 'agClientId': self._client_id}
+            ws = await self._session.ws_connect(f'{server}/userag', params=params)
 
-        agClientId = self._client_id
-        cancels = []
+        connection = GatewayConnection(ws, self._client_id)
+        tasks = []
         try:
-            params = {'token': self._token, 'agClientId': agClientId}
-            async with self._session.ws_connect(f'{server}/userag', params=params) as ws:
-                _LOGGER.debug('device gateway connected')
-                self._set_connected(True)
-
-                # 订阅设备状态
+            async with asyncio.timeout(SEND_TIMEOUT):
                 await ws.send_str(json.dumps({
-                    'agClientId': agClientId,
+                    'agClientId': self._client_id,
                     'topic': 'BoundDevs',
-                    'content': {
-                        'devs': [device.id for device in target_devices]
-                    }
+                    'content': {'devs': [device.id for device in target_devices]}
                 }))
-
-                # 定期发送心跳包
-                cancels.append(await self._start_heartbeat_sender(ws, agClientId))
-
-                # 对于部分设备需要定时发送刷新命令以保持数据更新
-                force_refresh_devices = [d for d in target_devices if d.product_name in FORCE_REFRESH_PRODUCT_NAMES]
-                if force_refresh_devices:
-                    cancels.append(
-                        await self._start_force_refresh_property_tracker(ws, agClientId, force_refresh_devices)
-                    )
-
-                # 监听事件总线来的控制命令
-                async def control_callback(e):
-                    await self._send_command(ws, agClientId, e.data['deviceId'], e.data['attributes'])
-
-                cancels.append(listen_event(self._hass, EVENT_DEVICE_CONTROL, control_callback))
-
-                # 网关只会在设备数据有变更的时候才会下发数据，所以刚连上网关时需要手动拉取一下数据
-                await self._init_devices(target_devices)
-
-                async for msg in ws:
-                    if msg.type == aiohttp.WSMsgType.TEXT:
-                        await self._parse_message(msg.data)
-                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING):
-                        raise RuntimeError("WebSocket 连接已关闭")
-                    elif msg.type == aiohttp.WSMsgType.ERROR:
-                        raise RuntimeError(f"WebSocket 连接发生异常: {ws.exception()}")
-                    else:
-                        _LOGGER.warning("收到未知类型的消息: {}".format(msg.type))
-        finally:
-            self._set_connected(False)
-            fire_event(self._hass, EVENT_GATEWAY_DISCONNECTED, {})
-            for cancel in cancels:
-                cancel()
-
-    def _set_connected(self, connected: bool) -> None:
-        """
-        记录网关连接状态，供服务调用判断指令能否下发
-        :param connected:
-        :return:
-        """
-        # 集成卸载时会先取消网关任务再清理hass.data，此处需要兼容data已被清理的情况
-        if DOMAIN in self._hass.data:
-            self._hass.data[DOMAIN]['gateway_connected'] = connected
-
-    async def _start_heartbeat_sender(self, ws, agClientId: str):
-        async def task(now):
-            try:
-                await ws.send_str(json.dumps({
-                    'agClientId': agClientId,
-                    'topic': 'HeartBeat',
-                    'content': {
-                        'sn': random_str(32),
-                        'duration': 0
-                    }
-                }))
-
-                _LOGGER.debug('Sending heartbeat')
-            except Exception:
-                _LOGGER.exception('Failed to send heartbeat')
-
-        return async_track_time_interval(self._hass, task, timedelta(seconds=60))
-
-    async def _start_force_refresh_property_tracker(self, ws, agClientId: str, devices: List[HaierDevice]):
-        async def task(now):
-            for device in devices:
-                try:
-                    await self._send_command(ws, agClientId, device.id, {'getAllProperty': 'getAllProperty'})
-                    _LOGGER.debug('Sent force refresh command to device: %s', device.id)
-                except Exception:
-                    _LOGGER.exception('Failed to send force refresh to device: %s', device.id)
-
-        return async_track_time_interval(self._hass, task, timedelta(seconds=60))
-
-    async def _init_devices(self, target_devices: List[HaierDevice]):
-        device_online_statues = await self._client.get_devices_online_status()
-
-        async def _fetch_snapshot(device):
-            # 跳过已离线的设备
-            if device.id in device_online_statues and device_online_statues[device.id] is False:
+            if self._hass.data.get(DOMAIN) is not self._runtime:
                 return
 
-            _LOGGER.debug("Fetching snapshot data for device: %s", device.id)
+            self._offline.clear()
+            self._connection = connection
+            self._runtime.update(gateway=connection, gateway_connected=True)
+            _LOGGER.debug('Gateway connected, subscription sent')
+            # 快照不能阻塞收包。任一循环结束或控制写入失败都要清理整个会话。
+            tasks = [
+                asyncio.create_task(self._refresh_devices(target_devices)),
+                asyncio.create_task(self._receive(ws)),
+                asyncio.create_task(self._heartbeat(connection, target_devices)),
+                asyncio.create_task(connection.closed.wait()),
+            ]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            raise ConnectionError('gateway closed')
+        finally:
+            connection.closed.set()
+            self._pending.clear()
+            for task in tasks:
+                task.cancel()
+            if self._runtime.get('gateway') is connection:
+                self._runtime.update(gateway=None, gateway_connected=False)
+                if self._hass.data.get(DOMAIN) is self._runtime:
+                    fire_event(self._hass, EVENT_GATEWAY_DISCONNECTED, {})
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                # 关闭超时不能吞掉取消信号，否则卸载时可能重新进入重试循环。
+                try:
+                    async with asyncio.timeout(SEND_TIMEOUT):
+                        await ws.close()
+                except Exception as err:
+                    _LOGGER.warning('WebSocket close failed (%s)', type(err).__name__)
 
-            snapshot_data = await self._client.get_device_snapshot_data(device.id)
-            fire_event(self._hass, EVENT_DEVICE_DATA_CHANGED, {
-                'deviceId': device.id,
-                'attributes': snapshot_data
-            })
+    async def _receive(self, ws):
+        while True:
+            try:
+                async with asyncio.timeout(RECEIVE_TIMEOUT):
+                    msg = await ws.receive()
+            except TimeoutError:
+                _LOGGER.warning('No inbound gateway messages for %ss', RECEIVE_TIMEOUT)
+                raise
+            if not self._active():
+                return
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                await self._parse_message(msg.data)
+            elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
+                              aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
+                _LOGGER.debug('WebSocket ended (%s)', msg.type.name)
+                raise ConnectionError('WebSocket closed')
+            else:
+                _LOGGER.debug('Ignoring WebSocket frame type %s', msg.type)
 
-        await asyncio.gather(*[_fetch_snapshot(d) for d in target_devices], return_exceptions=True)
+    async def _heartbeat(self, connection, devices):
+        force_refresh = [d for d in devices if d.product_name in FORCE_REFRESH_PRODUCT_NAMES]
+        while True:
+            await asyncio.sleep(HEARTBEAT_INTERVAL)
+            try:
+                async with asyncio.timeout(SEND_TIMEOUT):
+                    await connection.ws.send_str(json.dumps({
+                        'agClientId': self._client_id,
+                        'topic': 'HeartBeat',
+                        'content': {'sn': random_str(32), 'duration': 0}
+                    }))
+            except Exception as err:
+                _LOGGER.warning('Heartbeat write failed (%s)', type(err).__name__)
+                raise
+            for device in force_refresh:
+                await connection.send_command(device.id, {'getAllProperty': 'getAllProperty'})
+
+    async def _refresh_devices(self, devices):
+        """首次、重连和低频对账共用单一循环，失败只补拉出错的设备。"""
+        retry = []
+        while self._active():
+            failed = await self._init_devices(retry or devices)
+            if not self._active():
+                return
+            retry = [] if retry else failed
+            await asyncio.sleep(RETRY_INTERVAL if retry else REFRESH_INTERVAL)
+
+    async def _init_devices(self, devices):
+        # 从查询在线状态开始记录并发推送。上下线通知使本轮该设备的快照失效。
+        self._pending = {device.id: {} for device in devices}
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                status = await self._client.get_devices_online_status()
+        except Exception as err:
+            _LOGGER.warning('Online status unavailable (%s), fetching snapshots', type(err).__name__)
+            status = {}
+
+        limit = asyncio.Semaphore(3)
+        failed = []
+
+        async def fetch(device):
+            device_id = device.id
+            async with limit:
+                if device_id not in self._pending or not self._active():
+                    return
+                if status.get(device_id) is False and not self._pending[device_id]:
+                    self._set_online(device_id, False)
+                    return
+                if status.get(device_id) is True and device_id in self._offline:
+                    self._set_online(device_id, True)
+                if device_id in self._offline:
+                    return
+                try:
+                    async with asyncio.timeout(REQUEST_TIMEOUT):
+                        snapshot = await self._client.get_device_snapshot_data(device_id)
+                    if not isinstance(snapshot, dict) or not snapshot:
+                        raise ValueError('empty snapshot')
+                except Exception as err:
+                    _LOGGER.warning('Snapshot failed for %s (%s)', device_id, type(err).__name__)
+                    failed.append(device)
+                    return
+
+                changes = self._pending.get(device_id)
+                if changes is not None and self._active():
+                    _LOGGER.debug('Snapshot received (%d values, %d concurrent keys)', len(snapshot), len(changes))
+                    fire_event(self._hass, EVENT_DEVICE_DATA_CHANGED, {
+                        'deviceId': device_id,
+                        'attributes': snapshot | changes,
+                    })
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                for device in devices:
+                    group.create_task(fetch(device))
+            # 查询期间发生上下线切换的设备不能用旧快照，重新上线后补拉一次。
+            for device in devices:
+                if device.id not in self._pending and device.id not in self._offline and device not in failed:
+                    failed.append(device)
+        finally:
+            self._pending.clear()
+        return failed
+
+    def _set_online(self, device_id, online):
+        if online:
+            self._offline.discard(device_id)
+        else:
+            self._offline.add(device_id)
+        fire_event(self._hass, EVENT_DEVICE_ONLINE_CHANGED, {'deviceId': device_id, 'online': online})
 
     async def _parse_message(self, msg):
         msg = json.loads(msg)
         if msg['topic'] != 'GenMsgDown':
-            _LOGGER.debug('Received websocket data: ' + json.dumps(msg))
+            _LOGGER.debug('Ignoring gateway topic %s', msg['topic'])
             return
 
         # {
@@ -198,13 +313,11 @@ class HaierDeviceGateway:
         # 设备在线/离线监听
         if msg['content']['businType'] in ('DevOfflineNotify', 'DevOnlineNotify'):
             for device_id in data['devs']:
-                fire_event(self._hass, EVENT_DEVICE_ONLINE_CHANGED, {
-                    'deviceId': device_id,
-                    'online': msg['content']['businType'] == 'DevOnlineNotify'
-                })
+                self._pending.pop(device_id, None)
+                self._set_online(device_id, msg['content']['businType'] == 'DevOnlineNotify')
             return
 
-        _LOGGER.debug('Received websocket data: ' + json.dumps(msg))
+        _LOGGER.debug('Ignoring gateway message type %s', msg['content']['businType'])
 
     async def _process_digital_model(self, data):
         # {
@@ -249,37 +362,16 @@ class HaierDeviceGateway:
 
             attributes[attribute['name']] = attribute['value']
 
+        if not attributes or (deviceId in self._offline and not self._runtime['ignore_device_offline']):
+            return
+        _LOGGER.debug(
+            'DigitalModel received (%d values, power=%s, mode=%s, target=%s)',
+            len(attributes), 'onOffStatus' in attributes, 'operationMode' in attributes,
+            'targetTemperature' in attributes,
+        )
+        if deviceId in self._pending:
+            self._pending[deviceId].update(attributes)
         fire_event(self._hass, EVENT_DEVICE_DATA_CHANGED, {
             'deviceId': deviceId,
             'attributes': attributes
         })
-
-    @staticmethod
-    async def _send_command(ws, agClientId, deviceId: str, attributes: dict):
-        """
-        通过websocket发送控制命令
-        :param ws:
-        :param agClientId:
-        :param deviceId: 设备ID
-        :param attributes: 获取设备attributes (如: { "targetTemp": "42" })
-        :return:
-        """
-        sn = random_str(32)
-        await ws.send_str(json.dumps({
-            'agClientId': agClientId,
-            "topic": "BatchCmdReq",
-            'content': {
-                'trace': random_str(32),
-                'sn': sn,
-                'data': [
-                    {
-                        'sn': sn,
-                        'index': 0,
-                        'delaySeconds': 0,
-                        'subSn': sn + ':0',
-                        'deviceId': deviceId,
-                        'cmdArgs': attributes
-                    }
-                ]
-            }
-        }))

@@ -84,7 +84,7 @@ def retry_on_exception(exceptions, max_tries=3):
                             type(err).__name__, attempt
                         )
 
-            _LOGGER.error("达到最大重试次数 (%s): %s", max_tries, last_exception)
+            _LOGGER.error("达到最大重试次数 (%s): %s", max_tries, type(last_exception).__name__)
 
             raise last_exception
 
@@ -316,10 +316,7 @@ class HaierClient:
             self._assert_response_successful(content)
 
             if deviceId not in content['detailInfo']:
-                _LOGGER.warning("Device {} get digital model fail. response: {}".format(
-                    deviceId,
-                    json.dumps(content, ensure_ascii=False)
-                ))
+                _LOGGER.warning("Digital model missing for device %s", deviceId)
                 return []
 
             return json.loads(content['detailInfo'][deviceId])['attributes']
