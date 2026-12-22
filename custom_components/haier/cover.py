@@ -1,6 +1,6 @@
 import logging
 
-from homeassistant.components.cover import CoverEntity;
+from homeassistant.components.cover import CoverEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
@@ -30,26 +30,26 @@ class HaierCover(HaierAbstractEntity, CoverEntity):
         self._attr_is_closed = try_read_as_bool(self._attributes_data['onOffStatus'])
         self._attr_current_cover_position = int(self._attributes_data['openDegree'])
 
-    def open_cover(self, **kwargs) -> None:
+    async def async_open_cover(self, **kwargs) -> None:
         _LOGGER.debug("执行窗帘打开")
-        self._send_command({
+        await self._send_command({
             'onOffStatus': True
         })
 
-    def close_cover(self, **kwargs) -> None:
+    async def async_close_cover(self, **kwargs) -> None:
         _LOGGER.debug("执行窗帘关闭")
-        self._send_command({
+        await self._send_command({
             'onOffStatus': False
         })
 
-    def stop_cover(self, **kwargs) -> None:
+    async def async_stop_cover(self, **kwargs) -> None:
         _LOGGER.debug("执行窗帘暂停")
-        self._send_command({
+        await self._send_command({
             'pause': True
         })
 
-    def set_cover_position(self,position: int) -> None:
+    async def async_set_cover_position(self, **kwargs) -> None:
         _LOGGER.debug("执行设置窗帘开合度")
-        self._send_command({
-            'openDegree': position
+        await self._send_command({
+            'openDegree': kwargs['position']
         })

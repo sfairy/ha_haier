@@ -33,15 +33,14 @@ class HaierSelect(HaierAbstractEntity, SelectEntity):
 
     def _update_value(self):
         data_key = self._attribute.ext.get('data_key', self._attribute.key)
-        mapped = self._map_comparison_value(self._attributes_data.get(data_key))
+        mapped = self._map_comparison_value(self._attributes_data[data_key])
         options = list(self._attr_options or [])
         # Out-of-range device values (e.g. windSpeedLevel=0) must not become current_option
         self._attr_current_option = mapped if mapped in options else None
 
-    def select_option(self, option: str) -> None:
+    async def async_select_option(self, option: str) -> None:
         data_key = self._attribute.ext.get('data_key', self._attribute.key)
-        self._attr_current_option = option
-        self._send_command({
+        await self._send_command({
             data_key: self._map_comparison_value(option, fallback=option)
         })
 

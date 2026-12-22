@@ -65,14 +65,15 @@ class HaierClimate(HaierAbstractEntity, ClimateEntity):
                                         | ClimateEntityFeature.TURN_ON
 
     def _update_value(self):
-        if 'indoorTemperature' in self._attributes_data:
-            if NATIVE_TEMPERATURE:
-                self._attr_native_current_temperature = float(self._attributes_data['indoorTemperature'])
-            else:
-                self._attr_current_temperature = float(self._attributes_data['indoorTemperature'])
+        current = self._attributes_data.get('indoorTemperature')
+        current = float(current) if current is not None else None
+        if NATIVE_TEMPERATURE:
+            self._attr_native_current_temperature = current
+        else:
+            self._attr_current_temperature = current
 
-        if 'indoorHumidity' in self._attributes_data and float(self._attributes_data['indoorHumidity']) != 0:
-            self._attr_current_humidity = float(self._attributes_data['indoorHumidity'])
+        humidity = self._attributes_data.get('indoorHumidity')
+        self._attr_current_humidity = float(humidity or 0) or None
 
         if NATIVE_TEMPERATURE:
             self._attr_native_target_temperature = float(self._attributes_data['targetTemperature'])
@@ -92,14 +93,16 @@ class HaierClimate(HaierAbstractEntity, ClimateEntity):
                 2: HVACMode.DRY,
                 4: HVACMode.HEAT,
                 6: HVACMode.FAN_ONLY
-            }.get(int(self._attributes_data['operationMode']))
+            }[int(self._attributes_data['operationMode'])]
 
+            speed_key = 'windSpeedL' if self._attribute.ext['exist_multiple_vents'] else 'windSpeed'
+            speed = self._attributes_data.get(speed_key)
             self._attr_fan_mode = {
                 1: FAN_HIGH,
                 2: FAN_MEDIUM,
                 3: FAN_LOW,
                 5: FAN_AUTO
-            }.get(int(self._get_wind_speed()))
+            }.get(int(speed)) if speed is not None else None
 
             wind_direction_vertical = int(self._get_wind_direction_vertical())
             wind_direction_horizontal = int(self._get_wind_direction_horizontal())
@@ -115,37 +118,33 @@ class HaierClimate(HaierAbstractEntity, ClimateEntity):
                     if wind_direction_vertical != 0:
                         self._attr_swing_mode = SWING_VERTICAL
 
-    def turn_on(self) -> None:
-        self.set_hvac_mode(HVACMode.AUTO)
+    async def async_turn_on(self) -> None:
+        await self.async_set_hvac_mode(HVACMode.AUTO)
 
-    def turn_off(self) -> None:
-        self.set_hvac_mode(HVACMode.OFF)
+    async def async_turn_off(self) -> None:
+        await self.async_set_hvac_mode(HVACMode.OFF)
 
-    def set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         # 关机
         if hvac_mode == HVACMode.OFF:
-            self._send_command({
+            await self._send_command({
                 'onOffStatus': False
             })
             return
 
-        # 关机状态则先开机
+        gateway = self._get_gateway()
+        mode = {
+            HVACMode.AUTO: 0,
+            HVACMode.COOL: 1,
+            HVACMode.DRY: 2,
+            HVACMode.HEAT: 4,
+            HVACMode.FAN_ONLY: 6
+        }[hvac_mode]
         if not try_read_as_bool(self._attributes_data['onOffStatus']):
-            self._send_command({
-                'onOffStatus': True
-            })
+            await gateway.send_command(self._device.id, {'onOffStatus': True})
+        await gateway.send_command(self._device.id, {'operationMode': mode})
 
-        self._send_command({
-            'operationMode': {
-                HVACMode.AUTO: 0,
-                HVACMode.COOL: 1,
-                HVACMode.DRY: 2,
-                HVACMode.HEAT: 4,
-                HVACMode.FAN_ONLY: 6
-            }[hvac_mode]
-        })
-
-    def set_fan_mode(self, fan_mode: str) -> None:
+    async def async_set_fan_mode(self, fan_mode: str) -> None:
         value = {
             FAN_HIGH: 1,
             FAN_MEDIUM: 2,
@@ -154,16 +153,16 @@ class HaierClimate(HaierAbstractEntity, ClimateEntity):
         }[fan_mode]
 
         if self._attribute.ext['exist_multiple_vents']:
-            self._send_command({
+            await self._send_command({
                 'windSpeedL': value,
                 'windSpeedR': value
             })
         else:
-            self._send_command({
+            await self._send_command({
                 'windSpeed': value
             })
 
-    def set_swing_mode(self, swing_mode: str) -> None:
+    async def async_set_swing_mode(self, swing_mode: str) -> None:
         v_h_values = [0, 0]
         if swing_mode == SWING_OFF:
             v_h_values = [0, 0]
@@ -178,28 +177,22 @@ class HaierClimate(HaierAbstractEntity, ClimateEntity):
             v_h_values = [8, 7]
 
         if self._attribute.ext['exist_multiple_vents']:
-            self._send_command({
+            await self._send_command({
                 'windDirectionVerticalL': v_h_values[0],
                 'windDirectionVerticalR': v_h_values[0],
                 'windDirectionHorizontalL': v_h_values[1],
                 'windDirectionHorizontalR': v_h_values[1]
             })
         else:
-            self._send_command({
+            await self._send_command({
                 'windDirectionVertical': v_h_values[0],
                 'windDirectionHorizontal': v_h_values[1]
             })
 
-    def set_temperature(self, **kwargs) -> None:
-        self._send_command({
+    async def async_set_temperature(self, **kwargs) -> None:
+        await self._send_command({
             'targetTemperature': kwargs['temperature']
         })
-
-    def _get_wind_speed(self) -> str:
-        if self._attribute.ext['exist_multiple_vents']:
-            return self._attributes_data['windSpeedL']
-
-        return self._attributes_data['windSpeed']
 
     def _get_wind_direction_vertical(self) -> str:
         if self._attribute.ext['exist_multiple_vents']:
