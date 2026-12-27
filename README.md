@@ -12,7 +12,7 @@
 - 支持平台：`climate`、`water_heater`、`cover`、`sensor`、`binary_sensor`、`switch`、`select`、`number`、`button`
 - 支持空调、燃气热水器、储水式电热水器（半胆 / 整胆）、窗帘、洗衣机/干衣机，以及单向命令（如冰箱杀菌按钮）
 - 燃气热水器用水 / 用气统计传感器（日、月、年）
-- `haier.send_raw_command` 服务，可直接下发原始属性
+- `ha_haier.send_raw_command` 服务，可直接下发原始属性
 - UI 配置：设备筛选、实体筛选、实体名称、偏好设置
 
 ## 安装
@@ -31,7 +31,7 @@
 
 ### 手动安装
 
-1. 将本仓库中的 `custom_components/haier` 目录复制到 Home Assistant 配置目录下的 `custom_components/`
+1. 将本仓库中的 `custom_components/ha_haier` 目录复制到 Home Assistant 配置目录下的 `custom_components/`
 2. 重启 Home Assistant
 
 ## 配置
@@ -49,10 +49,10 @@
 
 ### 服务
 
-- `haier.send_raw_command`：使用海尔原始设备 ID 直接发送属性，内容不做校验。集成未加载或设备网关未连接时会报错。
+- `ha_haier.send_raw_command`：使用海尔原始设备 ID 直接发送属性，内容不做校验。集成未加载或设备网关未连接时会报错。
 
 ```yaml
-service: haier.send_raw_command
+service: ha_haier.send_raw_command
 data:
   device_id: AABBCCDDEEFF
   attrs:
@@ -86,7 +86,7 @@ v2.2.0 起实体 `entity_id` 由集成按 `unique_id` 统一生成，升级后�
 
 ```text
 ha_haier/
-├── custom_components/haier/
+├── custom_components/ha_haier/
 │   ├── brand/
 │   ├── translations/
 │   ├── manifest.json

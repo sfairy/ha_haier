@@ -1,4 +1,6 @@
+import ipaddress
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Dict
@@ -6,7 +8,7 @@ from typing import Any, Dict
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import AbortFlow, FlowResult
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers.config_entry_oauth2_flow import (
@@ -36,6 +38,7 @@ from .core.config import (
     DeviceFilterConfig,
     EntityFilterConfig,
     EntityNameConfig,
+    LocalControlConfig,
     PreferencesConfig,
 )
 from .haier import (
@@ -44,7 +47,7 @@ from .haier import (
 )
 from .haier.oauth2 import (
     HaierOAuth2Implementation,
-    get_redirect_uri,
+    get_derived_redirect_uri,
     is_registered_callback,
     supports_oauth2_login,
 )
@@ -60,6 +63,36 @@ APP_SOURCE_OPTIONS = {
     APP_SOURCE_WXAPP: '微信小程序',
     APP_SOURCE_APP: 'App',
 }
+
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$"
+)
+_HOST_SPLIT_RE = re.compile(r"[\s,;，；、]+")
+
+
+def _parse_local_hosts(raw: str) -> list[str]:
+    """解析本地控制额外主机列表（支持 IP 或主机名，去重）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in _HOST_SPLIT_RE.split(text):
+        if not token:
+            continue
+        try:
+            normalized = str(ipaddress.IPv4Address(token))
+        except ValueError:
+            if not _HOSTNAME_RE.match(token):
+                raise ValueError(f"invalid host: {token}")
+            last_label = token.rstrip(".").rsplit(".", 1)[-1]
+            if last_label.isdigit():
+                raise ValueError(f"invalid host: {token}")
+            normalized = token.lower()
+        if normalized not in seen:
+            seen.add(normalized)
+            out.append(normalized)
+    return out
 
 
 @dataclass(frozen=True)
@@ -207,6 +240,8 @@ class HaierConfigFlow(
         self._auth_implementation: str = ""
         # 重新认证时指向被修复的原条目，为 None 表示添加新账号
         self._reauth_entry: ConfigEntry | None = None
+        # 实际 HA 访问地址推导出的 OAuth 回调地址（用于提示页手动改写）
+        self._oauth_derived_redirect_uri: str = ""
 
     @property
     def logger(self) -> logging.Logger:
@@ -240,23 +275,24 @@ class HaierConfigFlow(
                 self._ag_client_id = generate_ag_client_id(self._region)
 
         # 海尔只为这个 client_id 注册了一个回调地址，且换 token 时会逐字符比对。
-        # 先用 HA 的对外地址推导一次：不匹配就在这里说清楚，别让用户白跑一趟
-        # 授权页再被 invalid_grant 拒掉。
-        redirect_uri = get_redirect_uri(self.hass)
-        if not is_registered_callback(redirect_uri):
+        # 授权请求和换 token 都强制使用登记地址（get_redirect_uri 固定返回它），
+        # 不再因 HA 对外地址不同而中止。若推导出的实际访问地址与登记值不同，
+        # 先展示提示页，告知用户授权后需要手动把浏览器回调地址改为推导出的网址。
+        derived_redirect_uri = get_derived_redirect_uri(self.hass)
+        if not is_registered_callback(derived_redirect_uri):
             _LOGGER.warning(
-                "oauth redirect mismatch: derived=%s required=%s",
-                redirect_uri,
+                "oauth redirect mismatch: derived=%s required=%s; "
+                "forcing registered callback, manual browser URL rewrite required",
+                derived_redirect_uri,
                 OAUTH2_CALLBACK_URL,
             )
-            return self.async_abort(
-                reason="oauth_redirect_mismatch",
-                description_placeholders={
-                    "current": redirect_uri,
-                    "required": OAUTH2_CALLBACK_URL,
-                },
-            )
+            self._oauth_derived_redirect_uri = derived_redirect_uri
+            return await self.async_step_oauth_redirect_hint()
 
+        return await self._async_start_oauth()
+
+    async def _async_start_oauth(self) -> ConfigFlowResult:
+        """注册 OAuth 实现并进入授权页。"""
         implementation = HaierOAuth2Implementation(
             self.hass, self._ag_client_id, self._region
         )
@@ -264,6 +300,22 @@ class HaierConfigFlow(
 
         return await self.async_step_pick_implementation(
             user_input={"implementation": DOMAIN}
+        )
+
+    async def async_step_oauth_redirect_hint(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """提示将强制使用登记回调地址，并说明授权后如何手动改写回调 URL。"""
+        if user_input is not None:
+            return await self._async_start_oauth()
+
+        return self.async_show_form(
+            step_id="oauth_redirect_hint",
+            data_schema=vol.Schema({}),
+            description_placeholders={
+                "current": self._oauth_derived_redirect_uri,
+                "required": OAUTH2_CALLBACK_URL,
+            },
         )
 
     async def async_oauth_create_entry(
@@ -385,7 +437,7 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
         """
         return self.async_show_menu(
             step_id="init",
-            menu_options=['account', 'device', 'entity_device_selector', 'entity_names', 'preferences']
+            menu_options=['account', 'device', 'entity_device_selector', 'entity_names', 'local_control', 'preferences']
         )
 
     async def async_step_account(self, user_input: dict[str, Any] | None = None) -> FlowResult:
@@ -452,6 +504,42 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
             return result
 
         return await self._async_save_account_authentication(result)
+
+    async def async_step_local_control(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """局域网本地控制设置（实验性）。"""
+        cfg = LocalControlConfig(self.hass, self.config_entry)
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            try:
+                hosts = _parse_local_hosts(user_input.get('hosts', ''))
+            except ValueError:
+                errors['hosts'] = 'invalid_host'
+            else:
+                new_enabled = bool(user_input.get('enabled', False))
+                if new_enabled != cfg.enabled or hosts != cfg.hosts:
+                    cfg.enabled = new_enabled
+                    cfg.hosts = hosts
+                    cfg.save()
+
+                return self.async_create_entry(title='', data={})
+
+        default_hosts = user_input.get('hosts', '') if user_input is not None else ', '.join(cfg.hosts)
+        default_enabled = (
+            bool(user_input.get('enabled', False)) if user_input is not None else cfg.enabled
+        )
+        return self.async_show_form(
+            step_id="local_control",
+            data_schema=vol.Schema(
+                {
+                    vol.Required('enabled', default=default_enabled): bool,
+                    vol.Optional('hosts', description={'suggested_value': default_hosts}): str,
+                }
+            ),
+            errors=errors,
+        )
 
     async def async_step_preferences(
         self, user_input: dict[str, Any] | None = None

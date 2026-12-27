@@ -5,7 +5,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from custom_components.haier.const import CONFIG_ENTRY_VERSION
+from custom_components.ha_haier.const import CONFIG_ENTRY_VERSION
 
 _LOGGER = logging.getLogger(__name__)
 

@@ -28,12 +28,12 @@ class HaierSelect(HaierAbstractEntity, SelectEntity):
     def __init__(self, device: HaierDevice, attribute: HaierAttribute):
         super().__init__(device, attribute)
 
-        if 'value_comparison_table' not in attribute.ext.keys():
-            raise ValueError('value_comparison_table must exist')
+        if 'option_by_value' not in attribute.ext or 'value_by_option' not in attribute.ext:
+            raise ValueError('option_by_value and value_by_option must exist')
 
     def _update_value(self):
         data_key = self._attribute.ext.get('data_key', self._attribute.key)
-        mapped = self._map_comparison_value(self._attributes_data.get(data_key))
+        mapped = self._lookup(self._attribute.ext['option_by_value'], self._attributes_data[data_key])
         options = list(self._attr_options or [])
         # Out-of-range device values (e.g. windSpeedLevel=0) must not become current_option
         self._attr_current_option = mapped if mapped in options else None
@@ -42,17 +42,18 @@ class HaierSelect(HaierAbstractEntity, SelectEntity):
         data_key = self._attribute.ext.get('data_key', self._attribute.key)
         self._attr_current_option = option
         self._send_command({
-            data_key: self._map_comparison_value(option, fallback=option)
+            data_key: self._lookup(
+                self._attribute.ext['value_by_option'], option, fallback=option
+            )
         })
 
-    def _map_comparison_value(self, value, fallback=None):
-        value_comparison_table = self._attribute.ext.get('value_comparison_table', {})
+    def _lookup(self, mapping, value, fallback=None):
         key = str(value)
-        if key not in value_comparison_table:
+        if key not in mapping:
             _LOGGER.debug(
-                'Device [%s] attribute [%s] value [%s] not in comparison table',
+                'Device [%s] attribute [%s] value [%s] not in mapping table',
                 self._device.id, self._attribute.key, value,
             )
             return fallback
 
-        return value_comparison_table.get(key)
+        return mapping.get(key)

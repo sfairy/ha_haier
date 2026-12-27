@@ -325,7 +325,7 @@ class HaierClient:
             return json.loads(content['detailInfo'][deviceId])['attributes']
 
     async def get_digital_model_from_cache(self, device: HaierDevice) -> list:
-        store = Store(self._hass, 1, 'haier/device_{}.json'.format(device.id))
+        store = Store(self._hass, 1, 'ha_haier/device_{}.json'.format(device.id))
         cache = None
         try:
             cache = await store.async_load()

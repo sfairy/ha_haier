@@ -39,12 +39,17 @@
                     "phone": "Phone number",
                     "password": "Password"
                 }
+            },
+            "oauth_redirect_hint": {
+                "title": "Official authorization (registered callback)",
+                "description": "Haier registers only one callback address. This official authorization will forcibly use that registered address:\n\n{required}\n\nYou can continue even if it differs from the address derived from this Home Assistant instance.\n\nAfter authorization, the browser will automatically redirect to the registered address above. If you access Home Assistant through another address, manually change the callback URL in the browser address bar to the URL derived from this Home Assistant instance:\n\n{current}\n\nKeep the /auth/external/callback path and all query parameters such as ?code=...&state=... unchanged, only replace the scheme/host/port prefix with the derived URL above, then press Enter to open it and finish authorization. Click Submit to continue to the official authorization page."
             }
         }
     },
     "options": {
         "error": {
-            "auth_error": "Authentication failed: {reason}"
+            "auth_error": "Authentication failed: {reason}",
+            "invalid_host": "Invalid IP address or hostname. Separate multiple entries with commas or spaces."
         },
         "abort": {
             "reauth_started": "Re-authentication started. Close this dialog and finish the authorization in the Haier integration card."
@@ -55,8 +60,9 @@
                     "account": "Update account",
                     "device": "Device Filter",
                     "entity_device_selector": "Entity Filter",
-                    "preferences": "Preferences",
-                    "entity_names": "Entity Names"
+                    "entity_names": "Entity Names",
+                    "local_control": "Local LAN Control (Experimental)",
+                    "preferences": "Preferences"
                 }
             },
             "account": {
@@ -84,6 +90,14 @@
                     "refresh_token": "Refresh Token",
                     "app_source": "Token source",
                     "access_user_token": "Access User Token"
+                }
+            },
+            "local_control": {
+                "title": "Local LAN Control (Experimental)",
+                "description": "Connect directly to supported appliances over LAN TCP 56800 (Haier uSS v2). Unsupported models or attributes automatically fall back to the cloud gateway.",
+                "data": {
+                    "enabled": "Enable local LAN control",
+                    "hosts": "Additional appliance IPs (optional, comma-separated, for cross-subnet unicast discovery)"
                 }
             },
             "preferences": {

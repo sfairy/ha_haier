@@ -6,7 +6,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.components.switch import SwitchDeviceClass
 from homeassistant.const import Platform, UnitOfTemperature, PERCENTAGE, UnitOfVolume, UnitOfEnergy, UnitOfTime
 
-from custom_components.haier.helpers import equals_ignore_case, contains_any_ignore_case
+from custom_components.ha_haier.helpers import equals_ignore_case, contains_any_ignore_case
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -131,7 +131,7 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
                 break
 
         # 燃气热水器
-        if 'outWaterTemp' in all_attribute_keys and 'targetTemp' in all_attribute_keys and 'onOffStatus' in all_attribute_keys:
+        if 'outWaterTemp' in all_attribute_keys and 'targetTemp' in all_attribute_keys and 'totalUseGasL' in all_attribute_keys:
             yield self._parse_as_gas_water_heater(attributes)
         # 储水式电热水器
         # 这类设备的 targetTemperature 是只读属性，实际通过可写的“洗浴温度”组命令
@@ -155,17 +155,7 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         for attr in attributes:
             if attr['name'].lower() in _control_attrs \
                     and equals_ignore_case(attr['valueRange']['type'], 'LIST'):
-                value_comparison_table = {}
-                for item in attr['valueRange']['dataList']:
-                    value_comparison_table[str(item['data'])] = item['desc']
-                    value_comparison_table[str(item['desc'])] = item['data']
-                yield HaierAttribute(
-                    attr['name'] + '_sel',
-                    attr['desc'],
-                    Platform.SELECT,
-                    {'options': [item['desc'] for item in attr['valueRange']['dataList']]},
-                    {'value_comparison_table': value_comparison_table, 'data_key': attr['name']}
-                )
+                yield self._parse_as_select(attr, entity_key=attr['name'] + '_sel')
 
 
     @staticmethod
@@ -210,24 +200,24 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         if unit:
             options['native_unit_of_measurement'] = unit
 
-        return HaierAttribute(attribute['name'], attribute['desc'], Platform.NUMBER, options)
+        return HaierAttribute(
+            attribute['name'], attribute['desc'], Platform.NUMBER, options,
+            ext={'data_type': step['dataType']},
+        )
 
     @staticmethod
-    def _parse_as_select(attribute):
-        value_comparison_table = {}
-        for item in attribute['valueRange']['dataList']:
-            value_comparison_table[str(item['data'])] = item['desc']
-            value_comparison_table[str(item['desc'])] = item['data']
-
+    def _parse_as_select(attribute, *, entity_key=None):
+        data_key = attribute['name']
+        data_list = attribute['valueRange']['dataList']
+        # 读取映射（设备值 -> 选项）与控制映射（选项 -> 设备值）分开保存，
+        # 避免选项文本与设备值相互覆盖（Upstream e2f09a34 / #312）。
         ext = {
-            'value_comparison_table': value_comparison_table
+            'data_key': data_key,
+            'option_by_value': {str(item['data']): item['desc'] for item in data_list},
+            'value_by_option': {str(item['desc']): item['data'] for item in data_list},
         }
-
-        options = {
-            'options': [item['desc'] for item in attribute['valueRange']['dataList']]
-        }
-
-        return HaierAttribute(attribute['name'], attribute['desc'], Platform.SELECT, options, ext)
+        options = {'options': [item['desc'] for item in data_list]}
+        return HaierAttribute(entity_key or data_key, attribute['desc'], Platform.SELECT, options, ext)
 
     @staticmethod
     def _parse_as_switch(attribute):
@@ -289,10 +279,11 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         else:
             raise RuntimeError('targetTemp attr not found')
 
+        data_step = target_temperature_attr['valueRange']['dataStep']
         options = {
-            'min_temp': float(target_temperature_attr['valueRange']['dataStep']['minValue']),
-            'max_temp': float(target_temperature_attr['valueRange']['dataStep']['maxValue']),
-            'target_temperature_step': float(target_temperature_attr['valueRange']['dataStep']['step'])
+            'min_temp': float(data_step['minValue']),
+            'max_temp': float(data_step['maxValue']),
+            'target_temperature_step': float(data_step['step'])
         }
 
         ext = {

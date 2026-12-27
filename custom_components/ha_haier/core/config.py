@@ -4,8 +4,8 @@ from typing import List
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from custom_components.haier.const import FILTER_TYPE_EXCLUDE, FILTER_TYPE_INCLUDE
-from custom_components.haier.core.client import DEFAULT_APP_SOURCE
+from custom_components.ha_haier.const import FILTER_TYPE_EXCLUDE, FILTER_TYPE_INCLUDE
+from custom_components.ha_haier.core.client import DEFAULT_APP_SOURCE
 
 
 class AccountConfig:
@@ -81,6 +81,41 @@ class PreferencesConfig:
                     'default_load_all_entity': self.default_load_all_entity,
                     'ignore_device_offline': self.ignore_device_offline
                 }
+            }
+        )
+
+
+class LocalControlConfig:
+    """局域网本地控制配置（实验性，默认关闭）。"""
+
+    __slots__ = ('_hass', '_config', 'enabled', 'hosts')
+
+    def __init__(self, hass: HomeAssistant, config: ConfigEntry):
+        self._hass = hass
+        self._config = config
+
+        cfg = config.data.get('local_control') or {}
+        self.enabled = bool(cfg.get('enabled', False))
+        raw_hosts = cfg.get('hosts', [])
+        self.hosts = (
+            [s for h in raw_hosts if (s := str(h).strip())]
+            if isinstance(raw_hosts, list)
+            else []
+        )
+
+    def save(self):
+        payload = {
+            'enabled': bool(self.enabled),
+            'hosts': list(self.hosts),
+        }
+        cur = self._config.data.get('local_control')
+        if cur == payload or (cur is None and not payload['enabled'] and not payload['hosts']):
+            return
+        self._hass.config_entries.async_update_entry(
+            self._config,
+            data={
+                **self._config.data,
+                'local_control': payload,
             }
         )
 

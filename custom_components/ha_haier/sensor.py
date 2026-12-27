@@ -65,7 +65,19 @@ class HaierSensor(HaierAbstractEntity, SensorEntity):
             self._attr_native_value = None
             return
 
-        self._attr_native_value = comparison_table[value] if value in comparison_table else value
+        if value in comparison_table:
+            self._attr_native_value = comparison_table[value]
+        elif str(value) in comparison_table:
+            self._attr_native_value = comparison_table[str(value)]
+        elif comparison_table:
+            # 已配置枚举映射但设备返回了未登记的值，返回 None 避免原始码值暴露给用户
+            _LOGGER.debug(
+                'Sensor [%s] value [%s] not in comparison table',
+                self._attribute.key, value,
+            )
+            self._attr_native_value = None
+        else:
+            self._attr_native_value = value
 
 
 class HaierConsumptionSensor(SensorEntity):
