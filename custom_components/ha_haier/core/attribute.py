@@ -130,8 +130,11 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
                 is_climate = True
                 break
 
-        # 燃气热水器
-        if 'outWaterTemp' in all_attribute_keys and 'targetTemp' in all_attribute_keys and 'totalUseGasL' in all_attribute_keys:
+        # 燃气热水器：不同机型物模型字段不完全一致（onOffStatus / totalUseGasL），
+        # 只要具备燃气热水器特有的出水温度与目标温度属性即可识别，避免误判导致
+        # 综合 water_heater 实体丢失。
+        if 'outWaterTemp' in all_attribute_keys and 'targetTemp' in all_attribute_keys \
+                and ('onOffStatus' in all_attribute_keys or 'totalUseGasL' in all_attribute_keys):
             yield self._parse_as_gas_water_heater(attributes)
         # 储水式电热水器
         # 这类设备的 targetTemperature 是只读属性，实际通过可写的“洗浴温度”组命令
